@@ -1,4 +1,4 @@
-import { generateAdvisory, INDIAN_CITIES, PROFILE_LABELS } from '../core/advisor'
+import { buildFallbackHourly, buildHourlyPoints, generateAdvisory, INDIAN_CITIES, PROFILE_LABELS } from '../core/advisor'
 import type { AirQualityAdvisory, HouseholdProfile, HourlyAqiPoint } from '../core/types'
 
 interface AppState {
@@ -65,14 +65,50 @@ export function mountSmogShieldApp(root: HTMLElement): void {
   async function fetchCityAdvisory(): Promise<void> {
     state.loading = true
     render()
+    const city = INDIAN_CITIES.find(c => c.id === state.cityId) ?? INDIAN_CITIES[0]
+    let loadedViaApi = false
     try {
       const url = `/api/advisory?city=${encodeURIComponent(state.cityId)}&profile=${encodeURIComponent(state.profile)}&swaps=${encodeURIComponent(state.selectedSwaps.join(','))}`
       const resp = await fetch(url)
-      state.advisory = (await resp.json()) as AirQualityAdvisory
-    } finally {
-      state.loading = false
-      render()
+      if (resp.ok && (resp.headers.get('content-type') ?? '').includes('application/json')) {
+        state.advisory = (await resp.json()) as AirQualityAdvisory
+        loadedViaApi = true
+      }
+    } catch {
+      // fall through to direct Open-Meteo browser fetch on static hosting
     }
+
+    if (!loadedViaApi) {
+      let hourly: HourlyAqiPoint[] | null = null
+      let live = false
+      try {
+        const omUrl =
+          `https://air-quality-api.open-meteo.com/v1/air-quality?latitude=${city.lat}&longitude=${city.lon}` +
+          `&hourly=pm10,pm2_5,nitrogen_dioxide,european_aqi&forecast_days=1&timezone=Asia%2FKolkata`
+        const omResp = await fetch(omUrl)
+        if (omResp.ok) {
+          const json = (await omResp.json()) as {
+            hourly?: { time?: string[]; pm2_5?: number[]; pm10?: number[]; nitrogen_dioxide?: number[]; european_aqi?: number[] }
+          }
+          if (json.hourly?.time?.length) {
+            live = true
+            hourly = buildHourlyPoints(
+              json.hourly.time,
+              json.hourly.pm2_5 ?? [],
+              json.hourly.pm10 ?? [],
+              json.hourly.nitrogen_dioxide ?? [],
+              json.hourly.european_aqi ?? [],
+            )
+          }
+        }
+      } catch {
+        // fall back to seasonal winter profile
+      }
+      state.advisory = generateAdvisory(city, hourly ?? buildFallbackHourly(city), state.profile, state.selectedSwaps, live)
+    }
+
+    state.loading = false
+    render()
   }
 
   function recomputeLocal(): void {
